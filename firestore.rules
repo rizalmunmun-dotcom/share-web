@@ -1,0 +1,264 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // This security rules file assumes the following data structures
+    // in the (default) Firestore Standard Edition database:
+    //
+    // Collection: rooms
+    // Document ID: {roomCode} - 6 to 12 uppercase alphanumeric chars matching ^[A-Z0-9]{6,12}$
+    // Fields:
+    //   - createdAt: timestamp (required, immutable, == request.time on create)
+    //   - updatedAt: timestamp (required, == request.time on create and update)
+    //
+    // Subcollection: rooms/{roomCode}/peers
+    // Document ID: {uid} - Firebase Anonymous Auth UID matching request.auth.uid
+    // Fields:
+    //   - uid: string (required, immutable, == request.auth.uid == {uid})
+    //   - lastSeenMs: int (required, > 0) - client heartbeat epoch in milliseconds
+    //
+    // Subcollection: rooms/{roomCode}/messages
+    // Document ID: {messageId}
+    // Fields (immutable after create; update/delete forbidden):
+    //   - senderUid: string (required, == request.auth.uid)
+    //   - text: string (required, length 1..20000)
+    //   - createdAtMs: int (required, > 0)
+    //
+    // Subcollection: rooms/{roomCode}/files
+    // Document ID: {fileId}
+    // Fields:
+    //   - senderUid: string (required, immutable, == request.auth.uid)
+    //   - name: string (required, immutable, length 1..255)
+    //   - type: string (required, immutable, length 0..120)
+    //   - size: int (required, immutable, 0..26214400 bytes / 25 MiB)
+    //   - chunkCount: int (required, immutable, 0..60; 0 iff size == 0)
+    //   - status: string (required, 'uploading' | 'ready'; transitions only 'uploading' -> 'ready')
+    //   - createdAtMs: int (required, immutable, > 0)
+    //
+    // Subcollection: rooms/{roomCode}/files/{fileId}/chunks
+    // Document ID: {chunkId}
+    // Fields (immutable after create; update/delete forbidden):
+    //   - senderUid: string (required, == request.auth.uid)
+    //   - index: int (required, 0..59)
+    //   - data: bytes (required, size 1..550000 bytes)
+    //
+    // ===============================================================
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Check if the user is authenticated (e.g., via Firebase Anonymous Auth)
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Check if the authenticated user owns the resource by document ID
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify UID hasn't been tampered with on create
+    function uidUnchanged() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == request.auth.uid;
+    }
+
+    // Ensure uid field is not modified on update
+    function uidNotModified() {
+      return !('uid' in request.resource.data) ||
+             request.resource.data.uid == resource.data.uid;
+    }
+
+    // Validate exact field set (all required, no extraneous fields)
+    function hasExactFields(data, fields) {
+      return data.keys().hasAll(fields) &&
+             data.keys().hasOnly(fields);
+    }
+
+    // Ensure immutable fields have not changed on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Validate roomCode format (6 to 12 uppercase alphanumeric characters)
+    function isValidRoomCode(roomCode) {
+      return roomCode is string &&
+             roomCode.size() >= 6 &&
+             roomCode.size() <= 12 &&
+             roomCode.matches('^[A-Z0-9]{6,12}$');
+    }
+
+    // Verify parent file document exists, belongs to caller, and is uploading
+    function isParentFileUploadingByOwner(roomCode, fileId) {
+      let filePath = /databases/$(database)/documents/rooms/$(roomCode)/files/$(fileId);
+      return exists(filePath) &&
+             get(filePath).data.senderUid == request.auth.uid &&
+             get(filePath).data.status == 'uploading';
+    }
+
+    // ===============================================================
+    // Domain Validators (Used in create and update rules)
+    // ===============================================================
+
+    function isValidRoom(data) {
+      return hasExactFields(data, ['createdAt', 'updatedAt']) &&
+             data.createdAt is timestamp &&
+             data.updatedAt is timestamp &&
+             data.updatedAt == request.time;
+    }
+
+    function isValidPeer(data, uid) {
+      return hasExactFields(data, ['uid', 'lastSeenMs']) &&
+             data.uid is string &&
+             data.uid == uid &&
+             data.uid == request.auth.uid &&
+             data.lastSeenMs is int &&
+             data.lastSeenMs > 0;
+    }
+
+    function isValidMessage(data) {
+      return hasExactFields(data, ['senderUid', 'text', 'createdAtMs']) &&
+             data.senderUid is string &&
+             data.senderUid == request.auth.uid &&
+             data.text is string &&
+             data.text.size() > 0 &&
+             data.text.size() <= 20000 &&
+             data.createdAtMs is int &&
+             data.createdAtMs > 0;
+    }
+
+    function isValidFile(data) {
+      return hasExactFields(data, [
+               'senderUid', 'name', 'type', 'size',
+               'chunkCount', 'status', 'createdAtMs'
+             ]) &&
+             data.senderUid is string &&
+             data.senderUid == request.auth.uid &&
+             data.name is string &&
+             data.name.size() > 0 &&
+             data.name.size() <= 255 &&
+             data.type is string &&
+             data.type.size() <= 120 &&
+             data.size is int &&
+             data.size >= 0 &&
+             data.size <= 26214400 &&
+             data.chunkCount is int &&
+             data.chunkCount >= 0 &&
+             data.chunkCount <= 60 &&
+             ((data.size == 0 && data.chunkCount == 0) ||
+              (data.size > 0 && data.chunkCount > 0)) &&
+             data.status in ['uploading', 'ready'] &&
+             data.createdAtMs is int &&
+             data.createdAtMs > 0;
+    }
+
+    function isValidChunk(data) {
+      return hasExactFields(data, ['senderUid', 'index', 'data']) &&
+             data.senderUid is string &&
+             data.senderUid == request.auth.uid &&
+             data.index is int &&
+             data.index >= 0 &&
+             data.index < 60 &&
+             data.data is bytes &&
+             data.data.size() > 0 &&
+             data.data.size() <= 550000;
+    }
+
+    // ===============================================================
+    // Collection Rules
+    // ===============================================================
+
+    match /rooms/{roomCode} {
+      // Room code acts as an ephemeral shared secret; forbid room enumeration
+      allow get: if isAuthenticated() && isValidRoomCode(roomCode);
+      allow list: if false;
+
+      allow create: if isAuthenticated() &&
+                       isValidRoomCode(roomCode) &&
+                       isValidRoom(request.resource.data) &&
+                       request.resource.data.createdAt == request.time;
+
+      allow update: if isAuthenticated() &&
+                       isValidRoomCode(roomCode) &&
+                       isValidRoom(request.resource.data) &&
+                       areImmutableFieldsUnchanged(['createdAt']) &&
+                       request.resource.data.createdAt == resource.data.createdAt;
+
+      allow delete: if false;
+
+      match /peers/{uid} {
+        allow read: if isAuthenticated() && isValidRoomCode(roomCode);
+
+        allow create: if isOwner(uid) &&
+                         isValidRoomCode(roomCode) &&
+                         uidUnchanged() &&
+                         isValidPeer(request.resource.data, uid);
+
+        allow update: if isOwner(uid) &&
+                         isValidRoomCode(roomCode) &&
+                         uidNotModified() &&
+                         areImmutableFieldsUnchanged(['uid']) &&
+                         isValidPeer(request.resource.data, uid);
+
+        allow delete: if isOwner(uid) && isValidRoomCode(roomCode);
+      }
+
+      match /messages/{messageId} {
+        allow read: if isAuthenticated() && isValidRoomCode(roomCode);
+
+        allow create: if isAuthenticated() &&
+                         isValidRoomCode(roomCode) &&
+                         isValidMessage(request.resource.data);
+
+        allow update, delete: if false;
+      }
+
+      match /files/{fileId} {
+        allow read: if isAuthenticated() && isValidRoomCode(roomCode);
+
+        allow create: if isAuthenticated() &&
+                         isValidRoomCode(roomCode) &&
+                         isValidFile(request.resource.data) &&
+                         (request.resource.data.status == 'uploading' ||
+                          (request.resource.data.status == 'ready' &&
+                           request.resource.data.size == 0 &&
+                           request.resource.data.chunkCount == 0));
+
+        allow update: if isAuthenticated() &&
+                         isValidRoomCode(roomCode) &&
+                         isValidFile(request.resource.data) &&
+                         resource.data.senderUid == request.auth.uid &&
+                         resource.data.status == 'uploading' &&
+                         areImmutableFieldsUnchanged([
+                           'senderUid', 'name', 'type', 'size',
+                           'chunkCount', 'createdAtMs'
+                         ]) &&
+                         request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']) &&
+                         request.resource.data.status == 'ready';
+
+        allow delete: if false;
+
+        match /chunks/{chunkId} {
+          allow read: if isAuthenticated() && isValidRoomCode(roomCode);
+
+          allow create: if isAuthenticated() &&
+                           isValidRoomCode(roomCode) &&
+                           isValidChunk(request.resource.data) &&
+                           isParentFileUploadingByOwner(roomCode, fileId);
+
+          allow update, delete: if false;
+        }
+      }
+    }
+
+    // Default deny all unmatched paths
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

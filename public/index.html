@@ -6,8 +6,6 @@
   <meta name="theme-color" content="#101827">
   <title>Share — Kirim Teks dan File</title>
 
-  <script src="/socket.io/socket.io.js"></script>
-
   <style>
     * { box-sizing: border-box; }
 
@@ -64,6 +62,11 @@
       cursor: pointer;
     }
 
+    button:disabled {
+      opacity: 0.6;
+      cursor: wait;
+    }
+
     button.secondary { background: #394760; }
 
     .row {
@@ -112,7 +115,7 @@
       <button id="join">Gabung</button>
       <button id="create" class="secondary">Buat kode</button>
     </div>
-    <div id="status">Menghubungkan ke server…</div>
+    <div id="status">Menghubungkan ke Firebase…</div>
   </section>
 
   <section>
@@ -142,11 +145,62 @@
   </section>
 </main>
 
-<script>
-  const socket = io();
+<script type="module">
+  import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+  import {
+    getAuth,
+    inMemoryPersistence,
+    setPersistence,
+    signInAnonymously
+  } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+  import {
+    Bytes,
+    addDoc,
+    collection,
+    deleteDoc,
+    doc,
+    getDoc,
+    getDocs,
+    getFirestore,
+    onSnapshot,
+    orderBy,
+    query,
+    serverTimestamp,
+    setDoc,
+    updateDoc
+  } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+  const firebaseConfig = {
+    apiKey: "AIzaSyATPjE6JVWBGAitvo_MelNP_Zxizfxnieo",
+    authDomain: "share-web-121826.firebaseapp.com",
+    projectId: "share-web-121826",
+    storageBucket: "share-web-121826.firebasestorage.app",
+    messagingSenderId: "1068033858374",
+    appId: "1:1068033858374:web:6f0055bc8fcb4e49dca347"
+  };
+
+  const app = initializeApp(firebaseConfig);
+  const auth = getAuth(app);
+  const db = getFirestore(app);
+
   const $ = (id) => document.getElementById(id);
-  const incomingFiles = new Map();
-  let joined = false;
+  const MAX_TEXT_LENGTH = 20000;
+  const MAX_FILE_BYTES = 25 * 1024 * 1024;
+  const CHUNK_SIZE = 512 * 1024;
+  const PEER_TTL_MS = 65000;
+
+  let currentRoom = null;
+  let currentUid = null;
+  let unsubPeers = null;
+  let unsubMessages = null;
+  let unsubFiles = null;
+  let heartbeatTimer = null;
+  let hadOtherPeer = false;
+
+  const seenMessageIds = new Set();
+  const handledFileIds = new Set();
+  const assemblingFileIds = new Set();
+  const createdBlobUrls = [];
 
   function status(message) {
     $("status").textContent = message;
@@ -162,50 +216,17 @@
     ).join("");
   }
 
-  function joinRoom() {
-    const code = $("room").value.trim().toUpperCase();
+  async function ensureSignedIn() {
+    if (auth.currentUser) {
+      currentUid = auth.currentUser.uid;
+      return currentUid;
+    }
 
-    socket.emit("room:join", code, (result) => {
-      if (!result?.ok) {
-        joined = false;
-        status(result?.error || "Tidak bisa bergabung ke ruang.");
-        return;
-      }
-
-      joined = true;
-      $("room").value = code;
-      status(
-        `Terhubung ke ruang ${code}. Buka ruang yang sama di perangkat lain.`
-      );
-    });
+    await setPersistence(auth, inMemoryPersistence);
+    const cred = await signInAnonymously(auth);
+    currentUid = cred.user.uid;
+    return currentUid;
   }
-
-  $("create").addEventListener("click", () => {
-    $("room").value = makeRoomCode();
-    joinRoom();
-  });
-
-  $("join").addEventListener("click", joinRoom);
-
-  $("room").addEventListener("keydown", (event) => {
-    if (event.key === "Enter") joinRoom();
-  });
-
-  socket.on("connect", () => {
-    status("Server terhubung. Buat atau masukkan kode ruang.");
-  });
-
-  socket.on("connect_error", () => {
-    status("Tidak dapat terhubung ke server.");
-  });
-
-  socket.on("peer:online", () => {
-    status("Perangkat lain sudah bergabung.");
-  });
-
-  socket.on("peer:offline", () => {
-    status("Perangkat lain terputus.");
-  });
 
   function addText(text, label) {
     const item = document.createElement("div");
@@ -235,16 +256,283 @@
     $("messages").prepend(item);
   }
 
-  $("sendText").addEventListener("click", () => {
-    if (!joined) return alert("Gabung ke ruang terlebih dahulu.");
+  function renderFileItem(fileData, blobUrl) {
+    const item = document.createElement("div");
+    item.className = "item";
+
+    const name = document.createElement("strong");
+    name.textContent = fileData.name;
+    item.append(name);
+
+    if (blobUrl) {
+      createdBlobUrls.push(blobUrl);
+      const download = document.createElement("a");
+      download.href = blobUrl;
+      download.download = fileData.name;
+      download.textContent = "Unduh file";
+      download.style.display = "block";
+      download.style.marginTop = "8px";
+      item.append(download);
+    } else {
+      const note = document.createElement("div");
+      note.className = "muted";
+      note.style.marginTop = "4px";
+      note.textContent = "Terkirim";
+      item.append(note);
+    }
+
+    $("files").prepend(item);
+  }
+
+  async function leaveCurrentRoom() {
+    if (heartbeatTimer) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (unsubPeers) {
+      unsubPeers();
+      unsubPeers = null;
+    }
+    if (unsubMessages) {
+      unsubMessages();
+      unsubMessages = null;
+    }
+    if (unsubFiles) {
+      unsubFiles();
+      unsubFiles = null;
+    }
+
+    if (currentRoom && currentUid) {
+      const oldRoom = currentRoom;
+      const oldUid = currentUid;
+      try {
+        await deleteDoc(doc(db, "rooms", oldRoom, "peers", oldUid));
+      } catch {
+        // Ignore cleanup errors on room leave
+      }
+    }
+
+    currentRoom = null;
+    hadOtherPeer = false;
+    seenMessageIds.clear();
+    handledFileIds.clear();
+    assemblingFileIds.clear();
+    $("messages").textContent = "";
+    $("files").textContent = "";
+    while (createdBlobUrls.length > 0) {
+      URL.revokeObjectURL(createdBlobUrls.pop());
+    }
+  }
+
+  async function joinRoom() {
+    const code = $("room").value.trim().toUpperCase();
+
+    if (!/^[A-Z0-9]{6,12}$/.test(code)) {
+      status("Kode harus 6–12 huruf atau angka.");
+      return;
+    }
+
+    $("join").disabled = true;
+    $("create").disabled = true;
+    status(`Menghubungkan ke ruang ${code}…`);
+
+    try {
+      const uid = await ensureSignedIn();
+      await leaveCurrentRoom();
+
+      const roomRef = doc(db, "rooms", code);
+      const roomSnap = await getDoc(roomRef);
+
+      if (!roomSnap.exists()) {
+        await setDoc(roomRef, {
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+      } else {
+        await updateDoc(roomRef, {
+          updatedAt: serverTimestamp()
+        });
+      }
+
+      const peerRef = doc(db, "rooms", code, "peers", uid);
+      await setDoc(peerRef, {
+        uid,
+        lastSeenMs: Date.now()
+      });
+
+      currentRoom = code;
+      $("room").value = code;
+      status(
+        `Terhubung ke ruang ${code}. Buka ruang yang sama di perangkat lain.`
+      );
+
+      heartbeatTimer = setInterval(() => {
+        if (!currentRoom || !currentUid) return;
+        updateDoc(doc(db, "rooms", currentRoom, "peers", currentUid), {
+          lastSeenMs: Date.now()
+        }).catch(() => {});
+      }, 20000);
+
+      unsubPeers = onSnapshot(
+        collection(db, "rooms", code, "peers"),
+        (snapshot) => {
+          const now = Date.now();
+          let otherCount = 0;
+
+          snapshot.forEach((peerDoc) => {
+            if (peerDoc.id === uid) return;
+            const data = peerDoc.data();
+            if (typeof data?.lastSeenMs === "number" && now - data.lastSeenMs < PEER_TTL_MS) {
+              otherCount += 1;
+            }
+          });
+
+          if (otherCount > 0) {
+            hadOtherPeer = true;
+            status("Perangkat lain sudah bergabung.");
+          } else if (hadOtherPeer) {
+            hadOtherPeer = false;
+            status("Perangkat lain terputus.");
+          }
+        },
+        () => {}
+      );
+
+      const messagesQuery = query(
+        collection(db, "rooms", code, "messages"),
+        orderBy("createdAtMs", "asc")
+      );
+      unsubMessages = onSnapshot(
+        messagesQuery,
+        (snapshot) => {
+          snapshot.docChanges().forEach((change) => {
+            if (change.type !== "added") return;
+            if (seenMessageIds.has(change.doc.id)) return;
+            seenMessageIds.add(change.doc.id);
+
+            const data = change.doc.data();
+            const label = data.senderUid === uid ? "Terkirim" : "Diterima";
+            addText(data.text, label);
+          });
+        },
+        (error) => {
+          status(`Gagal memuat pesan: ${error?.message || "kesalahan jaringan"}`);
+        }
+      );
+
+      const filesQuery = query(
+        collection(db, "rooms", code, "files"),
+        orderBy("createdAtMs", "asc")
+      );
+      unsubFiles = onSnapshot(
+        filesQuery,
+        (snapshot) => {
+          snapshot.forEach(async (fileDoc) => {
+            const fileId = fileDoc.id;
+            const fileData = fileDoc.data();
+
+            if (handledFileIds.has(fileId)) return;
+
+            if (fileData.status === "uploading") {
+              if (fileData.senderUid !== uid) {
+                status(`Menerima file ${fileData.name}…`);
+              }
+              return;
+            }
+
+            if (fileData.status !== "ready" || assemblingFileIds.has(fileId)) {
+              return;
+            }
+
+            if (fileData.senderUid === uid) {
+              handledFileIds.add(fileId);
+              renderFileItem(fileData, null);
+              return;
+            }
+
+            assemblingFileIds.add(fileId);
+
+            try {
+              let parts = [];
+              if (fileData.chunkCount > 0) {
+                const chunksSnap = await getDocs(
+                  query(
+                    collection(db, "rooms", code, "files", fileId, "chunks"),
+                    orderBy("index", "asc")
+                  )
+                );
+                chunksSnap.forEach((chunkDoc) => {
+                  const chunkData = chunkDoc.data();
+                  if (chunkData?.data) {
+                    parts.push(chunkData.data.toUint8Array());
+                  }
+                });
+              }
+
+              const blob = new Blob(parts, {
+                type: fileData.type || "application/octet-stream"
+              });
+              const url = URL.createObjectURL(blob);
+
+              handledFileIds.add(fileId);
+              renderFileItem(fileData, url);
+              status(`File ${fileData.name} siap diunduh.`);
+            } catch {
+              status(`Gagal memuat file ${fileData.name}.`);
+            } finally {
+              assemblingFileIds.delete(fileId);
+            }
+          });
+        },
+        (error) => {
+          status(`Gagal memuat daftar file: ${error?.message || "kesalahan jaringan"}`);
+        }
+      );
+    } catch (error) {
+      currentRoom = null;
+      status(`Gagal bergabung ke ruang: ${error?.message || "kesalahan jaringan"}`);
+    } finally {
+      $("join").disabled = false;
+      $("create").disabled = false;
+    }
+  }
+
+  $("create").addEventListener("click", () => {
+    $("room").value = makeRoomCode();
+    joinRoom();
+  });
+
+  $("join").addEventListener("click", joinRoom);
+
+  $("room").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") joinRoom();
+  });
+
+  $("sendText").addEventListener("click", async () => {
+    if (!currentRoom || !currentUid) {
+      return alert("Gabung ke ruang terlebih dahulu.");
+    }
 
     const text = $("text").value;
     if (!text.trim()) return;
+    if (text.length > MAX_TEXT_LENGTH) {
+      return alert("Ukuran maksimum teks adalah 20.000 karakter.");
+    }
 
-    socket.emit("text:send", { text });
-    addText(text, "Terkirim");
-    $("text").value = "";
-    status("Teks berhasil dikirim.");
+    $("sendText").disabled = true;
+    try {
+      await addDoc(collection(db, "rooms", currentRoom, "messages"), {
+        senderUid: currentUid,
+        text,
+        createdAtMs: Date.now()
+      });
+      $("text").value = "";
+      status("Teks berhasil dikirim.");
+    } catch {
+      status("Pengiriman teks gagal. Coba lagi.");
+    } finally {
+      $("sendText").disabled = false;
+    }
   });
 
   $("paste").addEventListener("click", async () => {
@@ -257,95 +545,93 @@
     }
   });
 
-  socket.on("text:receive", ({ text }) => {
-    addText(text, "Diterima");
-  });
-
   $("sendFile").addEventListener("click", async () => {
-    if (!joined) return alert("Gabung ke ruang terlebih dahulu.");
+    if (!currentRoom || !currentUid) {
+      return alert("Gabung ke ruang terlebih dahulu.");
+    }
 
     const file = $("file").files[0];
     if (!file) return alert("Pilih file terlebih dahulu.");
 
-    if (file.size > 25 * 1024 * 1024) {
+    if (file.size > MAX_FILE_BYTES) {
       return alert("Ukuran maksimum file adalah 25 MB.");
     }
 
-    const id = crypto.randomUUID();
-    const chunkSize = 64 * 1024;
+    const fileId = crypto.randomUUID();
+    const safeName = (file.name || "file").slice(0, 255);
+    const safeType = (file.type || "").slice(0, 120);
+    const chunkCount = file.size === 0 ? 0 : Math.ceil(file.size / CHUNK_SIZE);
+    const fileRef = doc(db, "rooms", currentRoom, "files", fileId);
 
-    socket.emit("file:start", {
-      id,
-      name: file.name,
-      type: file.type,
-      size: file.size
-    });
-
-    status(`Mengirim ${file.name}…`);
+    $("sendFile").disabled = true;
+    status(`Mengirim ${safeName}…`);
 
     try {
-      for (let offset = 0; offset < file.size; offset += chunkSize) {
-        const data = await file
-          .slice(offset, offset + chunkSize)
-          .arrayBuffer();
-
-        await new Promise((resolve, reject) => {
-          socket.emit("file:chunk", { id, data }, (result) => {
-            if (result?.ok) resolve();
-            else reject(new Error("Koneksi terputus."));
-          });
+      if (chunkCount === 0) {
+        await setDoc(fileRef, {
+          senderUid: currentUid,
+          name: safeName,
+          type: safeType,
+          size: 0,
+          chunkCount: 0,
+          status: "ready",
+          createdAtMs: Date.now()
         });
+      } else {
+        await setDoc(fileRef, {
+          senderUid: currentUid,
+          name: safeName,
+          type: safeType,
+          size: file.size,
+          chunkCount,
+          status: "uploading",
+          createdAtMs: Date.now()
+        });
+
+        for (let index = 0; index < chunkCount; index += 1) {
+          const start = index * CHUNK_SIZE;
+          const end = Math.min(start + CHUNK_SIZE, file.size);
+          const buffer = await file.slice(start, end).arrayBuffer();
+          const bytesVal = Bytes.fromUint8Array(new Uint8Array(buffer));
+          const chunkId = String(index).padStart(4, "0");
+
+          await setDoc(
+            doc(db, "rooms", currentRoom, "files", fileId, "chunks", chunkId),
+            {
+              senderUid: currentUid,
+              index,
+              data: bytesVal
+            }
+          );
+
+          status(`Mengirim ${safeName} (${index + 1}/${chunkCount})…`);
+        }
+
+        await updateDoc(fileRef, { status: "ready" });
       }
 
-      socket.emit("file:end", { id });
-      status(`File ${file.name} berhasil dikirim.`);
+      $("file").value = "";
+      status(`File ${safeName} berhasil dikirim.`);
     } catch {
       status("Pengiriman file gagal. Coba lagi.");
+    } finally {
+      $("sendFile").disabled = false;
     }
   });
 
-  socket.on("file:start", (file) => {
-    incomingFiles.set(file.id, {
-      ...file,
-      chunks: []
+  window.addEventListener("pagehide", () => {
+    if (currentRoom && currentUid) {
+      deleteDoc(doc(db, "rooms", currentRoom, "peers", currentUid)).catch(() => {});
+    }
+  });
+
+  ensureSignedIn()
+    .then(() => {
+      status("Firebase terhubung. Buat atau masukkan kode ruang.");
+    })
+    .catch(() => {
+      status("Tidak dapat terhubung ke Firebase.");
     });
-
-    status(`Menerima file ${file.name}…`);
-  });
-
-  socket.on("file:chunk", ({ id, data }) => {
-    const file = incomingFiles.get(id);
-    if (file) file.chunks.push(data);
-  });
-
-  socket.on("file:end", ({ id }) => {
-    const file = incomingFiles.get(id);
-    if (!file) return;
-
-    const blob = new Blob(file.chunks, {
-      type: file.type || "application/octet-stream"
-    });
-
-    const url = URL.createObjectURL(blob);
-    const item = document.createElement("div");
-    item.className = "item";
-
-    const name = document.createElement("strong");
-    name.textContent = file.name;
-
-    const download = document.createElement("a");
-    download.href = url;
-    download.download = file.name;
-    download.textContent = "Unduh file";
-    download.style.display = "block";
-    download.style.marginTop = "8px";
-
-    item.append(name, download);
-    $("files").prepend(item);
-
-    incomingFiles.delete(id);
-    status(`File ${file.name} siap diunduh.`);
-  });
 </script>
 </body>
 </html>

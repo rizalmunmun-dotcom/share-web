@@ -1,31 +1,19 @@
 # Share — Kirim Teks dan File
 
-Aplikasi web sederhana berbasis Express dan Socket.IO untuk mengirim teks dan file (maksimal 25 MB) secara langsung antarperangkat melalui browser (misalnya iPhone/iPad dan Windows).
+Aplikasi web sederhana untuk mengirim teks dan file (maksimal 25 MB) antarperangkat melalui browser (misalnya iPhone/iPad dan Windows), di-host di **Firebase Hosting** dengan sinkronisasi *real-time* melalui **Cloud Firestore** dan **Firebase Anonymous Authentication** (kompatibel dengan Firebase Spark Plan gratis).
 
-## Menjalankan Secara Lokal
+## Deploy ke Firebase
 
-1. Pasang dependensi:
+1. Pastikan sudah login Firebase CLI (`npx -y firebase-tools@latest login`).
+2. Gunakan project Firebase yang terkonfigurasi di `.firebaserc` (`share-web-121826`).
+3. Deploy layanan Hosting, Firestore Rules/Indexes, dan Auth:
    ```bash
-   npm install
+   npx -y firebase-tools@latest deploy --only hosting,firestore,auth
    ```
-2. Jalankan server:
-   ```bash
-   npm start
-   ```
-3. Buka `http://localhost:3000` di browser pada kedua perangkat/tab dan bergabunglah ke kode ruang yang sama (6–12 huruf atau angka).
 
 ## Batasan dan Catatan Keamanan
 
-- **Belum menggunakan enkripsi end-to-end (E2EE):** Versi MVP ini meneruskan teks dan potongan file melalui server menggunakan HTTPS/WSS (saat di-deploy). Jangan gunakan untuk mengirim kata sandi, token, atau informasi sangat sensitif.
-- **Kode ruang bersifat perlindungan dasar:** Kode ruang (6–12 karakter alfanumerik) berfungsi sebagai pengelompokan ruang sementara, bukan mekanisme autentikasi kuat.
-- **Tidak ada penyimpanan atau pencatatan isi di server:** Server meneruskan pesan secara langsung (*in-memory relay*) dan tidak mencatat isi teks maupun file pengguna ke log server.
-- **Batas ukuran:** Teks maksimal 20.000 karakter dan ukuran file maksimal 25 MB.
-
-## Deploy ke Render
-
-1. Unggah proyek ini ke repositori GitHub.
-2. Di Render, pilih **New → Web Service** dan hubungkan repositori GitHub tersebut.
-3. Gunakan konfigurasi:
-   - **Build Command:** `npm install`
-   - **Start Command:** `npm start`
-4. Setelah proses deploy selesai, buka URL HTTPS yang diberikan Render pada iPhone/iPad dan Windows untuk menguji pengiriman teks serta file.
+- **Belum menggunakan enkripsi end-to-end (E2EE):** Versi MVP ini mengirim teks dan potongan file melalui koneksi HTTPS/TLS ke Cloud Firestore pada project Firebase Anda. Jangan gunakan untuk mengirim kata sandi, token, atau informasi sangat sensitif.
+- **Kode ruang bersifat perlindungan dasar:** Kode ruang (6–12 karakter alfanumerik) berfungsi sebagai pengelompokan ruang sementara, bukan mekanisme autentikasi kuat. Aturan `firestore.rules` memblokir daftar semua ruang (`allow list: if false` pada `/rooms`), tetapi siapa pun yang mengetahui kode ruang dan mengakses aplikasi dapat membaca/menulis di ruang tersebut.
+- **Tidak ada pencatatan isi di server aplikasi:** Mode Firebase Hosting statis tidak menjalankan server Node kustom; file `server.js` dan `package.json` tetap disertakan sebagai referensi versi Express + Socket.IO awal.
+- **Batas ukuran:** Teks maksimal 20.000 karakter dan ukuran file maksimal 25 MB (dipecah per 512 KiB).
