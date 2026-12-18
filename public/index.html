@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101827">
+  <title>Share — Kirim Teks dan File</title>
+
+  <script src="/socket.io/socket.io.js"></script>
+
+  <style>
+    * { box-sizing: border-box; }
+
+    body {
+      margin: 0;
+      padding: 24px;
+      background: #101827;
+      color: #f3f6ff;
+      font: 16px system-ui, sans-serif;
+    }
+
+    main {
+      max-width: 680px;
+      margin: auto;
+    }
+
+    h1 { margin-bottom: 4px; }
+
+    .muted { color: #aeb9cc; }
+
+    a { color: #aebdff; }
+
+    section {
+      margin-top: 18px;
+      padding: 18px;
+      border: 1px solid #303d54;
+      border-radius: 16px;
+      background: #192337;
+    }
+
+    input, textarea, button {
+      padding: 12px;
+      border-radius: 10px;
+      font: inherit;
+    }
+
+    input, textarea {
+      width: 100%;
+      color: #f3f6ff;
+      background: #101827;
+      border: 1px solid #43516b;
+    }
+
+    textarea {
+      min-height: 110px;
+      resize: vertical;
+    }
+
+    button {
+      margin: 8px 6px 0 0;
+      color: white;
+      background: #506dff;
+      border: 0;
+      cursor: pointer;
+    }
+
+    button.secondary { background: #394760; }
+
+    .row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .row input { flex: 1; }
+
+    #status {
+      margin-top: 12px;
+      color: #aebdff;
+      overflow-wrap: anywhere;
+    }
+
+    .item {
+      padding: 12px 0;
+      border-top: 1px solid #303d54;
+      overflow-wrap: anywhere;
+    }
+
+    .item p { white-space: pre-wrap; }
+
+    @media (max-width: 480px) {
+      body { padding: 16px; }
+      .row {
+        align-items: stretch;
+        flex-direction: column;
+      }
+    }
+  </style>
+</head>
+
+<body>
+<main>
+  <h1>Share</h1>
+  <div class="muted">
+    Kirim teks dan file antara iPhone/iPad dan Windows.
+  </div>
+
+  <section>
+    <h2>Hubungkan perangkat</h2>
+    <div class="row">
+      <input id="room" placeholder="Masukkan kode ruang">
+      <button id="join">Gabung</button>
+      <button id="create" class="secondary">Buat kode</button>
+    </div>
+    <div id="status">Menghubungkan ke server…</div>
+  </section>
+
+  <section>
+    <h2>Kirim teks</h2>
+    <textarea
+      id="text"
+      placeholder="Tulis atau tempel teks di sini…"
+    ></textarea>
+    <button id="paste" class="secondary">Tempel dari clipboard</button>
+    <button id="sendText">Kirim teks</button>
+    <div id="messages"></div>
+  </section>
+
+  <section>
+    <h2>Kirim file</h2>
+    <input id="file" type="file">
+    <button id="sendFile">Kirim file</button>
+    <div class="muted">Batas ukuran file: 25 MB.</div>
+    <div id="files"></div>
+  </section>
+
+  <section>
+    <div class="muted">
+      Catatan: versi MVP ini belum memakai enkripsi end-to-end.
+      Hindari mengirim informasi sensitif.
+    </div>
+  </section>
+</main>
+
+<script>
+  const socket = io();
+  const $ = (id) => document.getElementById(id);
+  const incomingFiles = new Map();
+  let joined = false;
+
+  function status(message) {
+    $("status").textContent = message;
+  }
+
+  function makeRoomCode() {
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const values = crypto.getRandomValues(new Uint8Array(6));
+
+    return Array.from(
+      values,
+      (value) => alphabet[value % alphabet.length]
+    ).join("");
+  }
+
+  function joinRoom() {
+    const code = $("room").value.trim().toUpperCase();
+
+    socket.emit("room:join", code, (result) => {
+      if (!result?.ok) {
+        joined = false;
+        status(result?.error || "Tidak bisa bergabung ke ruang.");
+        return;
+      }
+
+      joined = true;
+      $("room").value = code;
+      status(
+        `Terhubung ke ruang ${code}. Buka ruang yang sama di perangkat lain.`
+      );
+    });
+  }
+
+  $("create").addEventListener("click", () => {
+    $("room").value = makeRoomCode();
+    joinRoom();
+  });
+
+  $("join").addEventListener("click", joinRoom);
+
+  $("room").addEventListener("keydown", (event) => {
+    if (event.key === "Enter") joinRoom();
+  });
+
+  socket.on("connect", () => {
+    status("Server terhubung. Buat atau masukkan kode ruang.");
+  });
+
+  socket.on("connect_error", () => {
+    status("Tidak dapat terhubung ke server.");
+  });
+
+  socket.on("peer:online", () => {
+    status("Perangkat lain sudah bergabung.");
+  });
+
+  socket.on("peer:offline", () => {
+    status("Perangkat lain terputus.");
+  });
+
+  function addText(text, label) {
+    const item = document.createElement("div");
+    item.className = "item";
+
+    const heading = document.createElement("strong");
+    heading.textContent = label;
+
+    const content = document.createElement("p");
+    content.textContent = text;
+
+    const copyButton = document.createElement("button");
+    copyButton.textContent = "Salin";
+
+    copyButton.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(text);
+        copyButton.textContent = "Tersalin";
+      } catch {
+        alert(
+          "Clipboard tidak tersedia. Silakan salin teks secara manual."
+        );
+      }
+    });
+
+    item.append(heading, content, copyButton);
+    $("messages").prepend(item);
+  }
+
+  $("sendText").addEventListener("click", () => {
+    if (!joined) return alert("Gabung ke ruang terlebih dahulu.");
+
+    const text = $("text").value;
+    if (!text.trim()) return;
+
+    socket.emit("text:send", { text });
+    addText(text, "Terkirim");
+    $("text").value = "";
+    status("Teks berhasil dikirim.");
+  });
+
+  $("paste").addEventListener("click", async () => {
+    try {
+      $("text").value = await navigator.clipboard.readText();
+    } catch {
+      alert(
+        "Clipboard tidak dapat dibaca. Coba tempel langsung ke kotak teks."
+      );
+    }
+  });
+
+  socket.on("text:receive", ({ text }) => {
+    addText(text, "Diterima");
+  });
+
+  $("sendFile").addEventListener("click", async () => {
+    if (!joined) return alert("Gabung ke ruang terlebih dahulu.");
+
+    const file = $("file").files[0];
+    if (!file) return alert("Pilih file terlebih dahulu.");
+
+    if (file.size > 25 * 1024 * 1024) {
+      return alert("Ukuran maksimum file adalah 25 MB.");
+    }
+
+    const id = crypto.randomUUID();
+    const chunkSize = 64 * 1024;
+
+    socket.emit("file:start", {
+      id,
+      name: file.name,
+      type: file.type,
+      size: file.size
+    });
+
+    status(`Mengirim ${file.name}…`);
+
+    try {
+      for (let offset = 0; offset < file.size; offset += chunkSize) {
+        const data = await file
+          .slice(offset, offset + chunkSize)
+          .arrayBuffer();
+
+        await new Promise((resolve, reject) => {
+          socket.emit("file:chunk", { id, data }, (result) => {
+            if (result?.ok) resolve();
+            else reject(new Error("Koneksi terputus."));
+          });
+        });
+      }
+
+      socket.emit("file:end", { id });
+      status(`File ${file.name} berhasil dikirim.`);
+    } catch {
+      status("Pengiriman file gagal. Coba lagi.");
+    }
+  });
+
+  socket.on("file:start", (file) => {
+    incomingFiles.set(file.id, {
+      ...file,
+      chunks: []
+    });
+
+    status(`Menerima file ${file.name}…`);
+  });
+
+  socket.on("file:chunk", ({ id, data }) => {
+    const file = incomingFiles.get(id);
+    if (file) file.chunks.push(data);
+  });
+
+  socket.on("file:end", ({ id }) => {
+    const file = incomingFiles.get(id);
+    if (!file) return;
+
+    const blob = new Blob(file.chunks, {
+      type: file.type || "application/octet-stream"
+    });
+
+    const url = URL.createObjectURL(blob);
+    const item = document.createElement("div");
+    item.className = "item";
+
+    const name = document.createElement("strong");
+    name.textContent = file.name;
+
+    const download = document.createElement("a");
+    download.href = url;
+    download.download = file.name;
+    download.textContent = "Unduh file";
+    download.style.display = "block";
+    download.style.marginTop = "8px";
+
+    item.append(name, download);
+    $("files").prepend(item);
+
+    incomingFiles.delete(id);
+    status(`File ${file.name} siap diunduh.`);
+  });
+</script>
+</body>
+</html>
